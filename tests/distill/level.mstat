@@ -1,6 +1,7 @@
 # license: CC0
 # note: normal map sRGB->linear applied (--linearize-normal)
 # note: height reconstructed via periodic Poisson integration from normals
+# note: no roughness map: roughness guessed from the slopes
 mstat 1
 name level
 size_m 0.500000

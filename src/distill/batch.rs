@@ -16,10 +16,10 @@ const DIRECTX: &str = "dx directx nordx normaldx normaldirectx";
 /// material's name, as in `green_rough_planks_diff`.
 const OTHER: &str = "diff diffuse col color basecolor albedo ao occlusion ambientocclusion arm \
                      bump metal metallic metalness spec specular gloss opacity mask";
-/// Extensions looked for in a folder.
-const KINDS: [&str; 15] = [
+/// Extensions looked for in a folder. OpenEXR cannot be read, but should not be missed either.
+const KINDS: [&str; 16] = [
     "pgm", "ppm", "pnm", "pfm", "raw", "f32", "bin", "csv", "png", "jpg", "jpeg", "tif", "tiff",
-    "bmp", "webp",
+    "bmp", "webp", "exr",
 ];
 
 /// One material to measure.
@@ -47,6 +47,8 @@ pub struct Job {
     pub source: String,
     /// License tag, one of [`LICENSES`].
     pub license: String,
+    /// What was wrong with its maps before they were read. It ends up in the profile.
+    pub warnings: Vec<String>,
 }
 
 impl Default for Job {
@@ -63,6 +65,7 @@ impl Default for Job {
             max_dim: 256,
             source: String::new(),
             license: String::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -79,18 +82,12 @@ impl Job {
         };
         // Before the first halving, or a gap would spread.
         let height = scalar(&self.height, &|g| filled(g.map(|v| v * self.height_scale_m)))?;
-        let (mut normal, mut notes, mut warning) = (None, Vec::new(), None);
+        let (mut normal, mut notes, mut warnings) = (None, Vec::new(), self.warnings.clone());
         if let Some(p) = &self.normal {
             let n = read::normals(p, self.raw_size, self.linearize_normal)?;
-            (notes, warning) = (n.note.into_iter().collect(), n.warning);
-            let mut map = n.map;
-            let name = p.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            let from = last(&name, NORMAL).unwrap_or(0);
-            if words(&name[from..]).any(|w| is(w, DIRECTX)) {
-                map = map.map(|[x, y, z]| [x, -y, z]);
-                notes.push("DirectX normal map, y turned round".into());
-            }
-            normal = Some(map.fit(self.max_dim, mean4_normal));
+            notes = n.notes;
+            warnings.extend(n.warning);
+            normal = Some(n.map.fit(self.max_dim, mean4_normal));
         }
         let rough = scalar(&self.rough, &|g| g)?;
 
@@ -101,7 +98,7 @@ impl Job {
             source: self.source.clone(),
             license: license.into(),
             notes: notes.into_iter().chain(measured.notes).collect(),
-            warnings: warning.into_iter().collect(),
+            warnings,
             ..measured
         })
     }
@@ -217,6 +214,7 @@ fn entry(entry: &Json, folder: &Path, base: &Job) -> Result<Job, String> {
             true => text("license")?.filter(|l| !l.is_empty()).ok_or("\"license\" is empty")?,
             false => base.license.clone(),
         },
+        warnings: Vec::new(),
     })
 }
 
@@ -226,6 +224,8 @@ fn discover(folder: &Path, base: &Job) -> Vec<Job> {
     let mut files = Vec::new();
     walk(folder, &mut files);
     files.sort();
+    // Last, so that they only count where there is nothing else.
+    files.sort_by_key(|f| exr(f));
     let mut base = base.clone();
     if base.source.is_empty() {
         base.source = format!("local:{}", folder.file_name().unwrap_or_default().to_string_lossy());
@@ -268,7 +268,32 @@ fn discover(folder: &Path, base: &Job) -> Vec<Job> {
         let job = found.entry(name).or_insert_with_key(|n| Job { name: n.clone(), ..base.clone() });
         slot(job).get_or_insert(file);
     }
-    found.into_values().collect()
+
+    let mut jobs: Vec<Job> = found.into_values().collect();
+    for job in &mut jobs {
+        // One that is nothing without them is left to fail, which says why.
+        if [&job.height, &job.normal].into_iter().flatten().all(|p| exr(p)) {
+            continue;
+        }
+        for map in [&mut job.height, &mut job.normal, &mut job.rough] {
+            if let Some(file) = map.take_if(|p| exr(p)) {
+                let file = file.file_name().unwrap_or_default().to_string_lossy();
+                job.warnings.push(format!("{file} passed over: OpenEXR pictures cannot be read"));
+            }
+        }
+    }
+    jobs
+}
+
+fn exr(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+}
+
+/// Whether a file name says that it is a DirectX normal map.
+pub(super) fn directx(file: &Path) -> bool {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let from = last(&name, NORMAL).unwrap_or(0);
+    words(&name[from..]).any(|w| is(w, DIRECTX))
 }
 
 /// Runs of Latin letters in a file name, accented ones too. An accent may be a character of its own

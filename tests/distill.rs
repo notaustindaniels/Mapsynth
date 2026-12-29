@@ -89,7 +89,8 @@ fn assert_same(got: &str, want: &str) {
 
 /// The files in `tests/distill` were written out of the same maps by the Python this was ported
 /// from (`scripts/distill_datasets.py`, last there in commit 8b407c5), its faults put right too.
-/// The maps are made-up noise: no data set stands behind the licenses that these files name.
+/// Only the note that roughness was guessed is new. The maps are made-up noise: no data set stands
+/// behind the licenses that these files name.
 #[test]
 fn profiles_match_those_of_the_python_tool() {
     let dir = folder("golden");
@@ -248,6 +249,7 @@ fn slopes_come_from_heights_and_directions_from_normals() {
     // Without a roughness map, steeper is rougher, up to a slope of 1.
     let guess = |step: f64| {
         let stairs = height_only("x", 1.0, &grid(16, |x, _| (x % 4 / 2) as f64 * step));
+        assert_eq!(stairs.notes, ["no roughness map: roughness guessed from the slopes"]);
         (stairs.slope_mean, stairs.rough_mean)
     };
     for (step, slope, rough) in [(0.0625, 0.5, 0.425), (0.125, 1.0, 0.7), (1.0, 8.0, 0.7)] {
@@ -639,7 +641,7 @@ fn srgb_normal_maps_are_noticed_and_put_right() {
     let tilted = ppm(16, |_, _| normal(-0.4, -0.4));
     for file in [ppm(16, |_, _| [0.5, 0.5, 1.0]), ppm(16, ripple), tilted] {
         let n = read("linear.ppm", file, false);
-        assert_eq!((n.note, n.warning), (None, None));
+        assert_eq!((n.notes, n.warning), (vec![], None));
     }
     let straight = read("linear.pnm", ppm(16, ripple), false).map;
     // Single texels on both sides of each limit: in brightness, in tilt and in length.
@@ -648,8 +650,8 @@ fn srgb_normal_maps_are_noticed_and_put_right() {
         ([187, 158, 255], false),
         ([212, 212, 255], true),
         ([214, 214, 255], false),
-        ([187, 187, 249], true),
-        ([187, 187, 247], false),
+        ([187, 187, 247], true),
+        ([187, 187, 246], false),
     ] {
         let n = read("one.ppm", netpbm("P6", 1, 1, 255, texel), false);
         assert_eq!(n.warning.is_some(), srgb, "{texel:?}");
@@ -661,9 +663,21 @@ fn srgb_normal_maps_are_noticed_and_put_right() {
     assert!(warning.starts_with("normal_map_likely_srgb (srgb.ppm): mean_rgb=(0.7"), "{warning}");
     assert!(warning.ends_with("; re-run with --linearize-normal"), "{warning}");
     let n = read("srgb.ppm", encoded, true);
-    assert!(n.warning.is_none() && n.note.unwrap().contains("sRGB->linear applied"));
+    assert!(n.warning.is_none() && n.notes[0].contains("sRGB->linear applied"));
     let same = |(a, b): (&[f64; 3], &[f64; 3])| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02);
     assert!(straight.d.iter().zip(&n.map.d).all(same));
+
+    // DirectX maps are turned round before that or, by Poly Haven, after it.
+    let turned = |[r, g, b]: [f64; 3]| [r, 1.0 - g, b];
+    for file in [
+        ppm(16, |x, y| turned(ripple(x, y)).map(to_srgb)),
+        ppm(16, |x, y| turned(ripple(x, y).map(to_srgb))),
+    ] {
+        assert!(read("srgb_nor_dx.ppm", file.clone(), false).warning.is_some());
+        let n = read("srgb_nor_dx.ppm", file, true);
+        assert!(n.warning.is_none() && n.notes.len() == 2, "{:?}", n.notes);
+        assert!(straight.d.iter().zip(&n.map.d).all(same));
+    }
 
     // The command says so twice: where it is seen, and in the profile.
     let (_, out, err) = distill(&dir, "--normal srgb.ppm --license CC0");
@@ -689,6 +703,10 @@ fn vectors_are_told_from_colours() {
         let n = normals(&dir.join("n.pfm"), (None, None), false).unwrap();
         assert!((n.map.d[0][0] - x).abs() < 1e-6, "{v:?}: {:?}", n.map);
     }
+    // DirectX ones are turned round as they are.
+    fs::write(dir.join("n_nor_dx.pfm"), file([0.0, -0.6, 0.8])).unwrap();
+    let n = normals(&dir.join("n_nor_dx.pfm"), (None, None), false).unwrap();
+    assert!((n.map.d[0][1] - 0.6).abs() < 1e-6, "{:?}", n.map);
     // Only colours can be sRGB.
     let vectors = |linearize| normals(&dir.join("n.pfm"), (None, None), linearize).unwrap();
     assert_eq!(vectors(true), vectors(false));
@@ -697,6 +715,11 @@ fn vectors_are_told_from_colours() {
     let n = normals(&dir.join("n.raw"), (Some(2), Some(1)), false).unwrap().map;
     assert_eq!((n.w, n.h), (2, 1));
     assert!((n.d[0][0] + 0.6).abs() < 1e-6 && (n.d[1][1] - 0.6).abs() < 1e-6, "{n:?}");
+    // A gap beside a colour does not make a vector of it.
+    let gap = [f32::NEG_INFINITY, 0.0, 1.0, 0.2, 0.5, 0.9].map(f32::to_le_bytes).concat();
+    fs::write(dir.join("n.raw"), gap).unwrap();
+    let n = normals(&dir.join("n.raw"), (Some(2), Some(1)), false).unwrap().map;
+    assert!(n.d[0] == [0.0, 0.0, 1.0] && (n.d[1][0] + 0.6).abs() < 1e-6, "{n:?}");
 }
 
 #[test]
@@ -872,6 +895,41 @@ fn batches_write_a_profile_for_each_material_and_a_summary() {
         assert!((code, out.as_str(), dir.join("two/a.mstat").is_file()) == (2, "", true));
         assert!(err.starts_with("WARNING: license") && err.contains(why), "{err}");
     }
+}
+
+#[test]
+fn exr_maps_in_a_folder_are_not_passed_over_in_silence() {
+    let dir = folder("exr");
+    fs::create_dir(dir.join("in")).unwrap();
+    let ramp = || netpbm("P5", 16, 16, 255, (0..256).map(|i| (i % 16 * 15) as u8));
+    for (file, data) in [
+        ("clay_disp_1k.exr", vec![]),
+        ("clay_nor_gl_1k.ppm", ppm(16, |x, _| normal((TAU * x as f64 / 16.0).cos(), 0.0))),
+        ("rock_disp_1k.pgm", ramp()),
+        ("rock_nor_gl_1k.exr", vec![]),
+        ("rock_rough_1k.EXR", vec![]),
+        // Here everything is there without them.
+        ("silt_disp_1k.exr", vec![]),
+        ("silt_disp_2k.pgm", ramp()),
+        ("silt_rough_1k.exr", vec![]),
+        ("silt_rough_1k.pgm", ramp()),
+    ] {
+        fs::write(dir.join("in").join(file), data).unwrap();
+    }
+    let (code, _, err) = distill(&dir, "--batch in --license CC0 --out out");
+    let warning = |file| format!("WARNING: {file} passed over: OpenEXR pictures cannot be read\n");
+    let files = ["clay_disp_1k.exr", "rock_nor_gl_1k.exr", "rock_rough_1k.EXR"];
+    assert_eq!((code, err), (0, files.map(warning).concat()));
+    let made = |name: &str| fs::read_to_string(dir.join("out").join(name)).unwrap();
+    assert!(made("clay.mstat").contains("# note: height reconstructed"));
+    assert_eq!(made("rock.mstat").matches("# warning: rock_").count(), 2);
+    assert!(!made("silt.mstat").contains("# warning") && !made("silt.mstat").contains("# note"));
+
+    // Without anything else there is nothing to measure.
+    fs::write(dir.join("in/sand_nor_gl_1k.exr"), "").unwrap();
+    fs::write(dir.join("in/sand_rough_1k.pgm"), ramp()).unwrap();
+    let (code, _, err) = distill(&dir, "--batch in --license CC0 --out out");
+    assert!(code == 2 && err.contains("sand_nor_gl_1k.exr: "), "{code} {err}");
 }
 
 #[test]

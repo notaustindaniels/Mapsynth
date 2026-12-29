@@ -106,6 +106,10 @@ Allowed license tags:
 as well. A `TIFF` may hold 8 or 16-bit grey or RGB, or 32-bit grey (whole numbers up to 65535, or
 floats). `mapsynth distill --help` lists every flag.
 
+It does not read `OpenEXR`, nor roughness packed into one picture with other maps (`_arm`). Poly Haven
+packs many normal and roughness maps as `OpenEXR`, but has all of them as `PNG` and `JPG` too. Without
+a roughness map, roughness is guessed from the slopes, and a `# note:` in the profile says so.
+
 Height maps stored as pictures go from 0 (black) to 1 (white), and 1 counts as one metre. Say how deep
 the relief is with `--height-scale-m`, or with `height_scale_m` in a manifest: without it, the slopes
 come out many times too steep. `PFM`, `RAW`, `CSV`, and float `TIFF` files that hold metres need none.
@@ -113,7 +117,8 @@ The depths in the commands below are examples.
 
 If nobody states the depth, guess it low and measure the height map alone, then the normal map alone,
 both with the right `--size-m` and with `--max-dim 0`. The guess times the first `slope` number of the
-normal map, divided by that of the height map, is a fair estimate.
+normal map, divided by that of the height map, is a rough estimate, and rather too deep: for the four
+scans in `docs/maxvalue/holo-beyond-nanite/real_fits` it is 1.3 to 1.6 times the depth used there.
 
 ### Self-Demo (Zero External Data)
 
@@ -182,6 +187,9 @@ cargo run --release -- distill \
   --out out_mstat/ \
   --format json
 ```
+
+In a batch, `--linearize-normal` counts for every normal map. If the sRGB warning names only some of
+them, use the flag on those alone, or set `"linearize_normal": true` for them in a manifest.
 
 Example `manifest.json`:
 

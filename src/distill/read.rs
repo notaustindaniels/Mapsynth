@@ -10,10 +10,10 @@ pub type RawSize = (Option<i64>, Option<i64>);
 /// A normal map, and what was noticed while reading it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Normals {
-    /// Unit vectors.
+    /// Unit vectors, y up.
     pub map: Grid<[f64; 3]>,
     /// How it was decoded, if not as it stands.
-    pub note: Option<String>,
+    pub notes: Vec<String>,
     /// What looks wrong with it.
     pub warning: Option<String>,
 }
@@ -53,8 +53,9 @@ pub fn scalar(path: &Path, size: RawSize) -> Result<Grid<f64>, String> {
     })
 }
 
-/// Read an OpenGL normal map. It holds vectors (-1 to 1) if anything in it is negative, else
-/// colours (0 to 1), which `linearize` takes out of sRGB first.
+/// Read a normal map: OpenGL, or DirectX if its name says so, whose y is turned round. It holds
+/// vectors (-1 to 1) if anything in it is negative, else colours (0 to 1), which `linearize` takes
+/// out of sRGB first.
 pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, String> {
     let texels = open(path, |kind, data| match kind {
         "pgm" | "ppm" | "pfm" | "pnm" => netpbm(data)?.colour(),
@@ -62,15 +63,23 @@ pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, S
         _ => Ok(picture(data)?.colour()?.map(|c| c.map(|v| f64::from(v) / 255.0))),
     })?;
 
-    let finite = || texels.d.iter().filter(|c| c.iter().all(|v| v.is_finite()));
-    let signed = finite().flatten().any(|v| *v < -1e-4);
-    let (mut note, mut warning) = (None, None);
+    let signed = known(&texels).flatten().any(|v| *v < -1e-4);
+    let directx = batch::directx(path);
+    // Little green: a finished sRGB picture was turned round. That has to be undone before it is
+    // decoded. To a linear one it makes no difference.
+    let early = directx && !signed && mean(&texels, 1) < 0.5;
+    let texels = if early { texels.map(|[r, g, b]| [r, 1.0 - g, b]) } else { texels };
+
+    let (mut notes, mut warning) = (Vec::new(), None);
     if linearize && !signed {
-        note = Some("normal map sRGB->linear applied (--linearize-normal)".into());
-    } else if !signed && let Some(why) = looks_srgb(finite) {
+        notes.push("normal map sRGB->linear applied (--linearize-normal)".into());
+    } else if !signed && let Some(why) = looks_srgb(&texels) {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         warning =
             Some(format!("normal_map_likely_srgb ({file}): {why}; re-run with --linearize-normal"));
+    }
+    if directx {
+        notes.push("DirectX normal map, y turned round".into());
     }
 
     let map = texels.map(|c| {
@@ -79,10 +88,21 @@ pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, S
             (false, true) => c.map(|v| linear(v) * 2.0 - 1.0),
             (false, false) => c.map(|v| v * 2.0 - 1.0),
         };
+        let y = if directx && !early { -y } else { y };
         // Not `z.max(1e-4)`, which would make a number of NaN.
         unit([x, y, if z < 1e-4 { 1e-4 } else { z }])
     });
-    Ok(Normals { map, note, warning })
+    Ok(Normals { map, notes, warning })
+}
+
+/// The texels without NaN and infinity.
+fn known(g: &Grid<[f64; 3]>) -> impl Iterator<Item = &[f64; 3]> {
+    g.d.iter().filter(|c| c.iter().all(|v| v.is_finite()))
+}
+
+/// The mean of one channel of those.
+fn mean(g: &Grid<[f64; 3]>, channel: usize) -> f64 {
+    known(g).fold(0.0, |s, c| s + c[channel]) / known(g).count() as f64
 }
 
 /// sRGB to linear (IEC 61966-2-1).
@@ -96,27 +116,25 @@ fn linear(c: f64) -> f64 {
 
 /// Whether colours make better normals once taken out of sRGB: closer to length 1 and less tilted
 /// on the whole. If so, the numbers that say so.
-fn looks_srgb<'a, I: Iterator<Item = &'a [f64; 3]>>(colours: impl Fn() -> I) -> Option<String> {
-    let n = colours().count() as f64;
-    let mean = |channel: usize| colours().fold(0.0, |s, c| s + c[channel]) / n;
-    let (red, green) = (mean(0), mean(1));
+fn looks_srgb(colours: &Grid<[f64; 3]>) -> Option<String> {
+    let (red, green) = (mean(colours, 0), mean(colours, 1));
     if red.min(green) <= 0.62 {
         return None;
     }
     // Mean x, mean y and mean error in length of the normals.
     let look = |decode: fn(f64) -> f64| {
         let mut s = [0.0; 3];
-        for c in colours() {
+        for c in known(colours) {
             let [x, y, z] = c.map(|v| decode(v) * 2.0 - 1.0);
             s[0] += x;
             s[1] += y;
             s[2] += ((x * x + y * y + z * z).sqrt() - 1.0).abs();
         }
-        s.map(|v| v / n)
+        s.map(|v| v / known(colours).count() as f64)
     };
     let (raw, lin) = (look(|v| v), look(linear));
     let tilt = |s: [f64; 3]| s[0].abs() + s[1].abs();
-    let srgb = tilt(lin) < tilt(raw) * 0.5 && lin[2] < raw[2] - 0.03;
+    let srgb = tilt(lin) < tilt(raw) * 0.5 && lin[2] < raw[2];
     srgb.then(|| {
         format!(
             "mean_rgb=({red:.3},{green:.3}) raw_xy=({:+.3},{:+.3}) raw_len_dev={:.3} -> \

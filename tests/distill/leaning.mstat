@@ -2,6 +2,7 @@
 # warning: academic/non-commercial source; stats only, do not bundle raw assets
 # warning: normal_map_likely_srgb (normal.ppm): mean_rgb=(0.718,0.738) raw_xy=(+0.437,+0.476) raw_len_dev=0.187 -> linear_xy=(-0.023,+0.014) linear_len_dev=0.053; re-run with --linearize-normal
 # note: height reconstructed via periodic Poisson integration from normals
+# note: no roughness map: roughness guessed from the slopes
 mstat 1
 name leaning
 size_m 0.500000

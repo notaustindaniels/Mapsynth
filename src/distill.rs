@@ -19,8 +19,12 @@
 //!   low on maps with a side longer than 64 texels or so;
 //! - the height map had gaps (NaN or infinity), which counted as 0 metres, or slopes of more than
 //!   20, where [`crate::micro_stats`] stops;
+//! - the height or roughness map was a PNG of 16-bit grey with alpha, as some of Poly Haven's are:
+//!   it was read with 8 bits;
 //! - the normal map was a DirectX one, or lay next to one in a folder, where the DirectX one was
 //!   picked: it was read as if it were OpenGL;
+//! - the normal map was an sRGB-encoded JPEG: there may have been no warning to pass
+//!   `--linearize-normal`;
 //! - they came from a folder and the material's own name holds a map's word, as in
 //!   `japanese_zelkova_bark` (`_z`) or `green_rough_planks`: other pictures were taken for maps;
 //! - two names in a batch made the same file: only the last was kept;
@@ -303,7 +307,8 @@ fn safe_name(name: &str) -> String {
 
 /// Measure a patch `size_m` metres wide. It takes a height map (metres), a normal map (OpenGL,
 /// unit vectors) or both. Without the first, heights are rebuilt from the normals. Without a
-/// roughness map, roughness is guessed from the slopes. Source and license are left empty.
+/// roughness map, roughness is guessed from the slopes. Notes say so. Source and license are left
+/// empty.
 pub fn measure(
     name: &str,
     size_m: f64,
@@ -356,7 +361,10 @@ pub fn measure(
             let mean = sum(r.d.iter().copied()) / n;
             (mean, (sum(r.d.iter().map(|v| (v - mean) * (v - mean))) / n).sqrt())
         }
-        None => ((0.15 + 0.55 * slope_mean.min(1.0)).clamp(0.05, 0.95), 0.0),
+        None => {
+            notes.push("no roughness map: roughness guessed from the slopes".into());
+            ((0.15 + 0.55 * slope_mean.min(1.0)).clamp(0.05, 0.95), 0.0)
+        }
     };
 
     Ok(Profile {
