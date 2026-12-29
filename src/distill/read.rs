@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Reads scanned maps from PGM, PPM, PFM, RAW `f32`, CSV, PNG and JPEG files. TIFF, BMP and WebP
+//! need the `scans` feature.
+use super::*;
+use std::path::Path;
+
+/// Width and height in texels of RAW files, which do not say it themselves.
+pub type RawSize = (Option<i64>, Option<i64>);
+
+/// A normal map, and what was noticed while reading it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Normals {
+    /// Unit vectors.
+    pub map: Grid<[f64; 3]>,
+    /// How it was decoded, if not as it stands.
+    pub note: Option<String>,
+    /// What looks wrong with it.
+    pub warning: Option<String>,
+}
+
+/// Texels of one channel or of three.
+enum Texels<C> {
+    Grey(Grid<f64>),
+    Colour(Grid<[C; 3]>),
+}
+
+impl<C> Texels<C> {
+    fn colour(self) -> Result<Grid<[C; 3]>, String> {
+        match self {
+            Texels::Colour(g) => Ok(g),
+            Texels::Grey(_) => Err("a normal map needs 3 channels, this has 1".into()),
+        }
+    }
+}
+
+/// Read a height or roughness map. Colours become grey.
+pub fn scalar(path: &Path, size: RawSize) -> Result<Grid<f64>, String> {
+    open(path, |kind, data| match kind {
+        "pgm" | "ppm" | "pfm" | "pnm" => Ok(match netpbm(data)? {
+            Texels::Grey(g) => g,
+            Texels::Colour(g) => g.map(|[r, g, b]| 0.2126 * r + 0.7152 * g + 0.0722 * b),
+        }),
+        "raw" | "f32" | "bin" => Ok(raw(data, size)?.map(|[v]| v)),
+        "csv" => csv(data),
+        _ => Ok(match picture(data)? {
+            Texels::Grey(g) => g,
+            Texels::Colour(g) => g.map(|c| {
+                // Rec. 601 luma in 16.16 fixed point, as image libraries round it.
+                let [r, g, b] = c.map(u32::from);
+                f64::from((r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16) / 255.0
+            }),
+        }),
+    })
+}
+
+/// Read an OpenGL normal map. It holds vectors (-1 to 1) if anything in it is negative, else
+/// colours (0 to 1), which `linearize` takes out of sRGB first.
+pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, String> {
+    let texels = open(path, |kind, data| match kind {
+        "pgm" | "ppm" | "pfm" | "pnm" => netpbm(data)?.colour(),
+        "raw" | "f32" | "bin" => raw(data, size),
+        _ => Ok(picture(data)?.colour()?.map(|c| c.map(|v| f64::from(v) / 255.0))),
+    })?;
+
+    let finite = || texels.d.iter().filter(|c| c.iter().all(|v| v.is_finite()));
+    let signed = finite().flatten().any(|v| *v < -1e-4);
+    let (mut note, mut warning) = (None, None);
+    if linearize && !signed {
+        note = Some("normal map sRGB->linear applied (--linearize-normal)".into());
+    } else if !signed && let Some(why) = looks_srgb(finite) {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        warning =
+            Some(format!("normal_map_likely_srgb ({file}): {why}; re-run with --linearize-normal"));
+    }
+
+    let map = texels.map(|c| {
+        let [x, y, z] = match (signed, linearize) {
+            (true, _) => c,
+            (false, true) => c.map(|v| linear(v) * 2.0 - 1.0),
+            (false, false) => c.map(|v| v * 2.0 - 1.0),
+        };
+        // Not `z.max(1e-4)`, which would make a number of NaN.
+        unit([x, y, if z < 1e-4 { 1e-4 } else { z }])
+    });
+    Ok(Normals { map, note, warning })
+}
+
+/// sRGB to linear (IEC 61966-2-1).
+fn linear(c: f64) -> f64 {
+    match c.clamp(0.0, 1.0) {
+        _ if !c.is_finite() => 0.0,
+        c if c <= 0.04045 => c / 12.92,
+        c => ((c + 0.055) / 1.055).powf(2.4),
+    }
+}
+
+/// Whether colours make better normals once taken out of sRGB: closer to length 1 and less tilted
+/// on the whole. If so, the numbers that say so.
+fn looks_srgb<'a, I: Iterator<Item = &'a [f64; 3]>>(colours: impl Fn() -> I) -> Option<String> {
+    let n = colours().count() as f64;
+    let mean = |channel: usize| colours().fold(0.0, |s, c| s + c[channel]) / n;
+    let (red, green) = (mean(0), mean(1));
+    if red.min(green) <= 0.62 {
+        return None;
+    }
+    // Mean x, mean y and mean error in length of the normals.
+    let look = |decode: fn(f64) -> f64| {
+        let mut s = [0.0; 3];
+        for c in colours() {
+            let [x, y, z] = c.map(|v| decode(v) * 2.0 - 1.0);
+            s[0] += x;
+            s[1] += y;
+            s[2] += ((x * x + y * y + z * z).sqrt() - 1.0).abs();
+        }
+        s.map(|v| v / n)
+    };
+    let (raw, lin) = (look(|v| v), look(linear));
+    let tilt = |s: [f64; 3]| s[0].abs() + s[1].abs();
+    let srgb = tilt(lin) < tilt(raw) * 0.5 && lin[2] < raw[2] - 0.03;
+    srgb.then(|| {
+        format!(
+            "mean_rgb=({red:.3},{green:.3}) raw_xy=({:+.3},{:+.3}) raw_len_dev={:.3} -> \
+             linear_xy=({:+.3},{:+.3}) linear_len_dev={:.3}",
+            raw[0], raw[1], raw[2], lin[0], lin[1], lin[2]
+        )
+    })
+}
+
+/// Read a file and hand it over with its extension in lower case. Errors name the file.
+fn open<T>(
+    path: &Path,
+    decode: impl FnOnce(&str, &[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    let kind = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|data| decode(&kind, &data))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// PGM, PPM (text or binary, up to 16 bits) and PFM.
+fn netpbm(data: &[u8]) -> Result<Texels<f64>, String> {
+    let bad = || "broken PGM, PPM or PFM header".to_string();
+    let mut rest = data;
+    let magic = word(&mut rest).ok_or_else(bad)?;
+    let channels = match magic {
+        "P2" | "P5" | "Pf" => 1,
+        "P3" | "P6" | "PF" => 3,
+        _ => return Err("not a PGM, PPM or PFM file".into()),
+    };
+    let mut side = || word(&mut rest)?.parse().ok().filter(|n: &usize| *n > 0);
+    let (w, h) = side().zip(side()).ok_or_else(bad)?;
+    // The largest value, or for a PFM the scale.
+    let top = word(&mut rest).ok_or_else(bad)?;
+    if let [9..=13 | b' ', body @ ..] = rest {
+        rest = body;
+    }
+
+    let count = [h, channels].into_iter().try_fold(w, usize::checked_mul);
+    let values: Vec<f64> = if matches!(magic, "Pf" | "PF") {
+        let scale: f64 = top.parse().ok().filter(|s| *s != 0.0).ok_or_else(bad)?;
+        let read = if scale < 0.0 { f32::from_le_bytes } else { f32::from_be_bytes };
+        let v: Vec<f64> =
+            items(rest, count)?.iter().map(|b| f64::from(read(*b)) * scale.abs()).collect();
+        // The bottom row comes first.
+        v.chunks(w * channels).rev().flatten().copied().collect()
+    } else {
+        let top: u16 = top.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?;
+        let scale = 1.0 / f64::from(top);
+        if matches!(magic, "P2" | "P3") {
+            (0..count.ok_or_else(short)?)
+                .map(|_| {
+                    let v = word(&mut rest).ok_or_else(short)?;
+                    let v: i64 = v.parse().map_err(|_| format!("'{v}' is not a whole number"))?;
+                    Ok(v as f64 * scale)
+                })
+                .collect::<Result<_, String>>()?
+        } else if top < 256 {
+            items(rest, count)?.iter().map(|[b]| f64::from(*b) * scale).collect()
+        } else {
+            items(rest, count)?.iter().map(|b| f64::from(u16::from_be_bytes(*b)) * scale).collect()
+        }
+    };
+    Ok(match channels {
+        1 => Texels::Grey(Grid { w, h, d: values }),
+        _ => Texels::Colour(Grid { w, h, d: values.as_chunks().0.to_vec() }),
+    })
+}
+
+/// The next word of a Netpbm file, past blanks and `#` comments.
+fn word<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
+    let blank = |c: &u8| matches!(c, 9..=13 | b' ');
+    loop {
+        match rest.first()? {
+            b'#' => *rest = &rest[rest.iter().position(|c| *c == b'\n').unwrap_or(rest.len())..],
+            c if blank(c) => *rest = &rest[1..],
+            _ => break,
+        }
+    }
+    let end = rest.iter().position(|c| blank(c) || *c == b'#').unwrap_or(rest.len());
+    let (word, tail) = rest.split_at(end);
+    *rest = tail;
+    std::str::from_utf8(word).ok()
+}
+
+/// The first `count` items of `N` bytes each. What comes after them is ignored.
+fn items<const N: usize>(data: &[u8], count: Option<usize>) -> Result<&[[u8; N]], String> {
+    count.and_then(|n| data.as_chunks().0.get(..n)).ok_or_else(short)
+}
+
+fn short() -> String {
+    "the file ends before its last texel".into()
+}
+
+/// Little-endian `f32`, `N` to a texel, without a header.
+fn raw<const N: usize>(data: &[u8], (w, h): RawSize) -> Result<Grid<[f64; N]>, String> {
+    let side = |n: Option<i64>| n.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+    let (w, h) =
+        side(w).zip(side(h)).ok_or("RAW float32 needs a positive --width and --height-px")?;
+    let count = [h, N].into_iter().try_fold(w, usize::checked_mul);
+    let values: Vec<f64> = items(data, count)
+        .map_err(|e| format!("{e} ({w}x{h}x{N} float32 expected, {} bytes found)", data.len()))?
+        .iter()
+        .map(|b| f64::from(f32::from_le_bytes(*b)))
+        .collect();
+    Ok(Grid { w, h, d: values.as_chunks().0.to_vec() })
+}
+
+/// A table of numbers. Empty cells and those that start with `#` do not count.
+fn csv(data: &[u8]) -> Result<Grid<f64>, String> {
+    let text = std::str::from_utf8(data).map_err(|e| e.to_string())?;
+    // Spreadsheets like to start with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (mut w, mut h, mut d) = (0, 0, Vec::new());
+    for line in text.split(['\n', '\r']) {
+        let start = d.len();
+        for cell in line.split(',') {
+            let cell = cell.trim();
+            // Both quotes or none: a cell like "0,5" is one number, and not one that can be read.
+            let bare = cell.strip_prefix('"').and_then(|c| c.strip_suffix('"'));
+            let cell = bare.unwrap_or(cell).trim();
+            if !cell.is_empty() && !cell.starts_with('#') {
+                d.push(cell.parse().map_err(|_| format!("'{cell}' is not a number"))?);
+            }
+        }
+        let found = d.len() - start;
+        if found == 0 {
+            continue;
+        }
+        if h == 0 {
+            w = found;
+        } else if found != w {
+            return Err(format!("row {} has {found} numbers, the first has {w}", h + 1));
+        }
+        h += 1;
+    }
+    if h == 0 { Err("no numbers in the file".into()) } else { Ok(Grid { w, h, d }) }
+}
+
+/// Any picture, told by what is in it, not by its name. Colours keep 8 bits a channel; one channel
+/// keeps all it has.
+fn picture(data: &[u8]) -> Result<Texels<u8>, String> {
+    use image::{DynamicImage::*, ImageFormat};
+    let format = match data {
+        // BigTIFF, which `image` does not know.
+        [b'I', b'I', b'+', 0, ..] | [b'M', b'M', 0, b'+', ..] => ImageFormat::Tiff,
+        _ => image::guess_format(data).map_err(|e| e.to_string())?,
+    };
+    // Not `format.reading_enabled()`: any other crate in a program can turn on more of `image`.
+    match format {
+        ImageFormat::Png | ImageFormat::Jpeg => {}
+        #[cfg(feature = "scans")]
+        ImageFormat::Bmp | ImageFormat::WebP => {}
+        #[cfg(feature = "scans")]
+        ImageFormat::Tiff => return tiff(data),
+        #[cfg(not(feature = "scans"))]
+        ImageFormat::Bmp | ImageFormat::WebP | ImageFormat::Tiff => {
+            return Err(format!("reading {format:?} needs a build with --features scans"));
+        }
+        _ => return Err(format!("{format:?} pictures cannot be read")),
+    }
+    if format == ImageFormat::Jpeg && !ends(data) {
+        return Err(short());
+    }
+    let img = image::load_from_memory_with_format(data, format).map_err(|e| e.to_string())?;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Ok(match img {
+        ImageLuma8(_) | ImageLumaA8(_) => {
+            let d = img.into_luma8().iter().map(|v| f64::from(*v) / 255.0).collect();
+            Texels::Grey(Grid { w, h, d })
+        }
+        ImageLuma16(_) | ImageLumaA16(_) => {
+            let d = img.into_luma16().iter().map(|v| f64::from(*v)).collect();
+            Texels::Grey(whole(Grid { w, h, d }))
+        }
+        ImageRgb16(_) | ImageRgba16(_) => {
+            let d = img.to_rgb16().pixels().map(|p| p.0.map(|v| (v >> 8) as u8)).collect();
+            Texels::Colour(Grid { w, h, d })
+        }
+        _ => Texels::Colour(Grid { w, h, d: img.to_rgb8().pixels().map(|p| p.0).collect() }),
+    })
+}
+
+/// Whether a JPEG has its end marker. The decoder does not mind if it has not, and paints grey what
+/// is missing from a file that was cut short.
+fn ends(mut jpeg: &[u8]) -> bool {
+    loop {
+        jpeg = match jpeg {
+            [0xff, 0xda, scan @ ..] => return scan.windows(2).any(|w| w == [0xff, 0xd9]),
+            // Step over the segments of the header: a thumbnail in there has an end marker too.
+            [0xff, 0xc0..=0xcf | 0xdb..=0xfe, a, b, ..] => {
+                jpeg.get(2 + usize::from(u16::from_be_bytes([*a, *b]))..).unwrap_or_default()
+            }
+            [_, rest @ ..] => rest,
+            [] => return false,
+        }
+    }
+}
+
+/// Whole numbers scaled to 0..1. A deep file whose values all fit in 8 bits is an 8-bit map.
+fn whole(g: Grid<f64>) -> Grid<f64> {
+    let scale = if g.d.iter().any(|v| *v > 255.0) { 65535.0 } else { 255.0 };
+    g.map(|v| v / scale)
+}
+
+/// TIFF, by its own decoder: [`image`] knows no single channel of floats or signed numbers, and
+/// scanned heights are often just that. Floats are taken as they are.
+#[cfg(feature = "scans")]
+fn tiff(data: &[u8]) -> Result<Texels<u8>, String> {
+    use ::tiff::ColorType::{Gray, Multiband, RGB, RGBA};
+    use ::tiff::decoder::{Decoder, DecodingResult as D, Limits};
+    use ::tiff::tags::Tag;
+
+    /// The first `N` channels of each texel, stored side by side or in one plane after another.
+    fn first<T: Copy, const N: usize>(v: &[T], w: usize, h: usize, planar: bool) -> Grid<[T; N]> {
+        let (texel, channel) = if planar { (1, w * h) } else { (v.len() / (w * h), 1) };
+        let at = |i: usize| std::array::from_fn(|c| v[i * texel + c * channel]);
+        Grid { w, h, d: (0..w * h).map(at).collect() }
+    }
+
+    // As much as `image` allows the other formats.
+    const LARGEST: usize = 512 << 20;
+
+    let text = |e: ::tiff::TiffError| e.to_string();
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = LARGEST;
+    limits.intermediate_buffer_size = LARGEST;
+    let mut file = Decoder::new(std::io::Cursor::new(data)).map_err(text)?.with_limits(limits);
+    let (w, h) = file.dimensions().map_err(text)?;
+    let (w, h) = (w as usize, h as usize);
+    let kind = file.colortype().map_err(text)?;
+    // Colours may be stored multiplied by their alpha, the channel after them.
+    let extras = file.find_tag_unsigned_vec::<u16>(Tag::ExtraSamples).map_err(text)?;
+    let faded = extras.is_some_and(|kinds| kinds.first() == Some(&1));
+
+    // What the decoder passes over, gets wrong or panics at.
+    let mut tag = |t, or: u32| file.find_tag_unsigned(t).map(|v| v.unwrap_or(or)).map_err(text);
+    let (channels, tile) = (tag(Tag::SamplesPerPixel, 1)?, tag(Tag::TileLength, 0)?);
+    let planar = channels > 1 && tag(Tag::PlanarConfiguration, 1)? == 2;
+    let extra = !planar && channels > kind.num_samples().into();
+    let inverse = tag(Tag::PhotometricInterpretation, 1)? == 0;
+    let (packing, predicted) = (tag(Tag::Compression, 1)?, tag(Tag::Predictor, 1)? > 1);
+    for (odd, how) in [
+        (
+            // Unpacked, PackBits and JPEG. Pillow leaves the tag there when it is handed the tags
+            // of another file. Other programs pass over it, the decoder would obey it.
+            predicted && matches!(packing, 1 | 7 | 32773),
+            "with a predictor that its packing does not have: save it without that tag",
+        ),
+        (
+            // They would come out as 1 - v, which leaves little of small ones.
+            kind == Gray(32) && inverse && tag(Tag::SampleFormat, 1)? == 3,
+            "as floats with white as zero: save it with black as zero",
+        ),
+        ((2..=8).contains(&tag(Tag::Orientation, 1)?), "mirrored or turned: save it upright"),
+        (tag(Tag::FillOrder, 1)? == 2, "with the bits of each byte in reverse: save it anew"),
+        (
+            planar && tile > 0 && !(h as u32).is_multiple_of(tile),
+            "in tiles of one channel each: save it in strips",
+        ),
+        (
+            extra && (tile > 0 || predicted),
+            "with extra channels in tiles or with a predictor: save it without them",
+        ),
+        (
+            faded && matches!(kind, Multiband { .. }),
+            "as grey multiplied by alpha: save it without alpha",
+        ),
+    ] {
+        if odd {
+            return Err(format!("the TIFF is stored {how}"));
+        }
+    }
+
+    // A JPEG in here would be read as whole, too, if it is cut short: see `ends`.
+    if packing == 7 {
+        let (at, size) = match tile {
+            0 => (Tag::StripOffsets, Tag::StripByteCounts),
+            _ => (Tag::TileOffsets, Tag::TileByteCounts),
+        };
+        let mut list = |t| file.find_tag_unsigned_vec::<u64>(t).map_err(text);
+        let mut parts = list(at)?.into_iter().flatten().zip(list(size)?.into_iter().flatten());
+        if parts.any(|(at, size)| at.saturating_add(size) > data.len() as u64) {
+            return Err(short());
+        }
+    }
+
+    // Of planes that do not all fit, it would read the first and say nothing.
+    if file.image_buffer_layout().map_err(text)?.complete_len > LARGEST {
+        return Err("the TIFF is too large".into());
+    }
+    let mut v = D::U8(Vec::new());
+    file.read_image_to_buffer(&mut v).map_err(|e| match text(e) {
+        // It says so of sound files too, if a tile ends in one flat colour.
+        e if tile > 0 && e.contains("no lzw end code") => format!("{e}: save it in strips"),
+        e => e,
+    })?;
+    let colour = |v: &[u8]| match faded {
+        false => first(v, w, h, planar),
+        true => first(v, w, h, planar).map(|[r, g, b, a]| {
+            let a = u32::from(a);
+            [r, g, b].map(|c| (u32::from(c) * 255).checked_div(a).unwrap_or(0).min(255) as u8)
+        }),
+    };
+    Ok(match (kind, v) {
+        (RGB(8) | RGBA(8), D::U8(v)) => Texels::Colour(colour(&v)),
+        (RGB(16) | RGBA(16), D::U16(v)) => {
+            let v: Vec<u8> = v.iter().map(|v| (v >> 8) as u8).collect();
+            Texels::Colour(colour(&v))
+        }
+        // Grey with alpha comes as two bands.
+        (Gray(8) | Multiband { bit_depth: 8, .. }, D::U8(v)) => {
+            Texels::Grey(first(&v, w, h, planar).map(|[v]| f64::from(v) / 255.0))
+        }
+        (Gray(16) | Multiband { bit_depth: 16, .. }, D::U16(v)) => {
+            Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| f64::from(v))))
+        }
+        (Gray(16), D::I16(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))),
+        // Above 65535 nobody can tell which number stands for white.
+        (Gray(32), D::U32(v)) if v.iter().any(|v| *v > 65535) => {
+            return Err("whole numbers above 65535: save them as 16-bit grey or as floats".into());
+        }
+        (Gray(32), D::U32(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))),
+        (Gray(32), D::I32(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))),
+        (Gray(32), D::F32(v)) => Texels::Grey(first(&v, w, h, planar).map(|[v]| v.into())),
+        _ => {
+            return Err(format!(
+                "{kind:?} TIFF cannot be read: save it as unsigned 8 or 16-bit grey or RGB without \
+                 JPEG, or as 32-bit floats"
+            ));
+        }
+    })
+}
