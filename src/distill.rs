@@ -21,20 +21,23 @@
 //!   20, where [`crate::micro_stats`] stops;
 //! - the height or roughness map was a PNG of 16-bit grey with alpha, as some of Poly Haven's are:
 //!   it was read with 8 bits;
+//! - the height or roughness map was a grey PNG or TIFF of 16 or 32-bit whole numbers, none above
+//!   255: it was taken for an 8-bit map saved with more bits, and came out 257 times as high. If it
+//!   was one, keep the profile: such a map now has to be multiplied by 257 first;
 //! - the normal map was a DirectX one, or lay next to one in a folder, where the DirectX one was
 //!   picked: it was read as if it were OpenGL;
 //! - the normal map was an sRGB-encoded JPEG: there may have been no warning to pass
 //!   `--linearize-normal`;
+//! - the normal map had gaps and was read with that flag: they became steep walls;
 //! - they came from a folder and the material's own name holds a map's word, as in
 //!   `japanese_zelkova_bark` (`_z`) or `green_rough_planks`: other pictures were taken for maps;
 //! - two names in a batch made the same file: only the last was kept;
 //! - the patch was less than 0.1 mm wide: `size_m` was rounded to whole micrometres.
 //!
-//! Two things the maps do not tell:
-//! - Every map is taken to repeat. If one does not, the step from edge to edge counts as a slope.
-//!   Rough ground hides it, but the kurtosis of a smooth or tilted scan goes up many times over.
-//! - A grey PNG or TIFF of 16 or 32-bit whole numbers, none above 255, is taken for an 8-bit one
-//!   and comes out 257 times as high.
+//! In folders, the word for a map has to stand alone now: `rock_heightA.csv` is no longer found.
+//!
+//! Every map is taken to repeat. If one does not, the step from edge to edge counts as a slope.
+//! Rough ground hides it, but the kurtosis of a smooth or tilted scan goes up many times over.
 
 use std::f64::consts::{PI, TAU};
 

@@ -88,9 +88,9 @@ fn assert_same(got: &str, want: &str) {
 }
 
 /// The files in `tests/distill` were written out of the same maps by the Python this was ported
-/// from (`scripts/distill_datasets.py`, last there in commit 8b407c5), its faults put right too.
-/// Only the note that roughness was guessed is new. The maps are made-up noise: no data set stands
-/// behind the licenses that these files name.
+/// from (`scripts/distill_datasets.py`, last there in commit 8b407c5), once the faults that show in
+/// them were put right there too. Only the note that roughness was guessed is new. The maps are
+/// made-up noise: no data set stands behind the licenses that these files name.
 #[test]
 fn profiles_match_those_of_the_python_tool() {
     let dir = folder("golden");
@@ -309,7 +309,8 @@ fn only_open_licenses_pass() {
     assert!(err.contains("Unsupported or proprietary license tag 'Proprietary-Foo'"), "{err}");
 }
 
-/// Six texels, 0 to 1 in steps of a fifth, in every format.
+/// Six texels, 0 to 1 in steps of a fifth, in every format. Files named `dark` hold 0 to 255 in 16
+/// or 32 bits, where 255 is not white but 1/257 of it, and those named `sunk` hold 0 to -255.
 #[test]
 fn every_format_reads_the_same() {
     let dir = folder("formats");
@@ -345,6 +346,8 @@ fn every_format_reads_the_same() {
     let rgb = image::RgbImage::from_raw(3, 2, bytes.into_iter().flat_map(grey).collect()).unwrap();
     files.push(("8.png", png(l8.into(), image::ImageFormat::Png)));
     files.push(("16.png", png(image::DynamicImage::ImageLuma16(l16), image::ImageFormat::Png)));
+    let l16 = image::ImageBuffer::from_raw(3, 2, bytes.map(u16::from).to_vec()).unwrap();
+    files.push(("dark.png", png(image::DynamicImage::ImageLuma16(l16), image::ImageFormat::Png)));
     files.push(("rgb.PNG", png(rgb.clone().into(), image::ImageFormat::Png)));
     #[cfg(feature = "scans")]
     {
@@ -362,9 +365,14 @@ fn every_format_reads_the_same() {
         files.push(("u8.tif", tiff::<Gray8>(&bytes)));
         files.push(("u16.tif", tiff::<Gray16>(&words)));
         files.push(("u32.tif", tiff::<Gray32>(&words.map(u32::from))));
-        // None above 255, so these count as 8-bit values.
-        files.push(("i16.tiff", tiff::<GrayI16>(&bytes.map(i16::from))));
-        files.push(("i32.tif", tiff::<GrayI32>(&bytes.map(i32::from))));
+        files.push(("i32.tif", tiff::<GrayI32>(&words.map(i32::from))));
+        files.push(("dark_u16.tif", tiff::<Gray16>(&bytes.map(u16::from))));
+        files.push(("dark_u32.tif", tiff::<Gray32>(&bytes.map(u32::from))));
+        files.push(("sunk_i16.tiff", tiff::<GrayI16>(&bytes.map(|b| -i16::from(b)))));
+        files.push(("sunk_i32.tif", tiff::<GrayI32>(&bytes.map(|b| -i32::from(b)))));
+        fs::write(dir.join("beyond.tif"), tiff::<GrayI32>(&[0, 0, 0, 0, 0, -65536])).unwrap();
+        let err = scalar(&dir.join("beyond.tif"), (None, None)).unwrap_err();
+        assert!(err.contains("beyond.tif: -65536 does not fit in 16 bits"), "{err}");
         files.push(("rgb8.tif", tiff::<RGB8>(&bytes.map(grey).concat())));
         files.push(("rgba8.tif", tiff::<RGBA8>(&bytes.map(|b| [b, b, b, 9]).concat())));
         let deep = |b: u8| u16::from(b) << 8 | 0x5a;
@@ -402,7 +410,12 @@ fn every_format_reads_the_same() {
         fs::write(dir.join(name), file).unwrap();
         let g = scalar(&dir.join(name), (Some(3), Some(2))).unwrap();
         assert_eq!((g.w, g.h), (3, 2), "{name}");
-        let same = g.d.iter().zip(floats).all(|(a, b)| (a - f64::from(b)).abs() < 1e-7);
+        let times = match &name[..4] {
+            "dark" => 257.0,
+            "sunk" => -257.0,
+            _ => 1.0,
+        };
+        let same = g.d.iter().zip(floats).all(|(a, b)| (a * times - f64::from(b)).abs() < 1e-7);
         assert!(same, "{name}: {g:?}");
     }
 }
@@ -562,7 +575,7 @@ fn tiffs_are_read_as_they_are_meant_or_not_at_all() {
         ("white as zero", &[strip, white, &[(SampleFormat, &[3])]]),
         ("too large", &[strip, large]),
         ("too large", &[strips, apart, large]),
-        ("above 65535", &[strip, white]),
+        ("does not fit in 16 bits", &[strip, white]),
         // These can be read, but are grey: 8 and 16 bits with alpha.
         ("3 channels", &[strip, black, grey]),
         ("3 channels", &[strip, black, grey, &[(BitsPerSample, &[16; 2])]]),
@@ -720,6 +733,36 @@ fn vectors_are_told_from_colours() {
     fs::write(dir.join("n.raw"), gap).unwrap();
     let n = normals(&dir.join("n.raw"), (Some(2), Some(1)), false).unwrap().map;
     assert!(n.d[0] == [0.0, 0.0, 1.0] && (n.d[1][0] + 0.6).abs() < 1e-6, "{n:?}");
+}
+
+/// A gap changes neither the other texels nor what is said about the map.
+#[test]
+fn a_gap_in_a_normal_map_is_level() {
+    let dir = folder("normal_gaps");
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    // Nearly level in sRGB, the same turned round after that, and a vector.
+    for (name, texel) in [
+        ("n.raw", [0.74, 0.72, 1.0]),
+        ("n_nor_dx.raw", [0.74, 0.28, 1.0]),
+        ("vector.raw", [-0.6, 0.0, 0.8]),
+    ] {
+        for linearize in [false, true] {
+            let read = |two: [[f32; 3]; 2]| {
+                let bytes = two.map(|c| c.map(f32::to_le_bytes).concat()).concat();
+                fs::write(dir.join(name), bytes).unwrap();
+                normals(&dir.join(name), (Some(2), Some(1)), linearize).unwrap()
+            };
+            let mut want = read([texel; 2]);
+            want.map.d[0] = [0.0, 0.0, 1.0];
+            for gap in [nan, inf, -inf] {
+                for channel in 0..3 {
+                    let mut two = [texel; 2];
+                    two[0][channel] = gap;
+                    assert_eq!(read(two), want, "{name} {linearize}: {gap} in channel {channel}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

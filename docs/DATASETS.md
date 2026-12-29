@@ -115,6 +115,12 @@ the relief is with `--height-scale-m`, or with `height_scale_m` in a manifest: w
 come out many times too steep. `PFM`, `RAW`, `CSV`, and float `TIFF` files that hold metres need none.
 The depths in the commands below are examples.
 
+In `PNG` and `TIFF` files, white is 255 with 8 bits and 65535 with 16 bits or 32-bit whole numbers,
+however dark the map is. A grey 8-bit map saved as 16 or 32-bit whole numbers, but not scaled up,
+comes out 257 times too low: multiply its values by 257 first. Mark gaps as NaN, in `PFM`, `RAW`,
+`CSV`, or float `TIFF` files: a number such as -9999 counts as a height. Numbers in those files are
+taken as they are: if they come from a picture, divide them by 255 or 65535 first.
+
 If nobody states the depth, guess it low and measure the height map alone, then the normal map alone,
 both with the right `--size-m` and with `--max-dim 0`. The guess times the first `slope` number of the
 normal map, divided by that of the height map, is a rough estimate, and rather too deep: for the four

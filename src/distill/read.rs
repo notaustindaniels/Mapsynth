@@ -83,14 +83,17 @@ pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, S
     }
 
     let map = texels.map(|c| {
+        // A gap has no direction, whatever its other channels say.
+        if !c.iter().all(|v| v.is_finite()) {
+            return UP;
+        }
         let [x, y, z] = match (signed, linearize) {
             (true, _) => c,
             (false, true) => c.map(|v| linear(v) * 2.0 - 1.0),
             (false, false) => c.map(|v| v * 2.0 - 1.0),
         };
         let y = if directx && !early { -y } else { y };
-        // Not `z.max(1e-4)`, which would make a number of NaN.
-        unit([x, y, if z < 1e-4 { 1e-4 } else { z }])
+        unit([x, y, z.max(1e-4)])
     });
     Ok(Normals { map, notes, warning })
 }
@@ -107,11 +110,8 @@ fn mean(g: &Grid<[f64; 3]>, channel: usize) -> f64 {
 
 /// sRGB to linear (IEC 61966-2-1).
 fn linear(c: f64) -> f64 {
-    match c.clamp(0.0, 1.0) {
-        _ if !c.is_finite() => 0.0,
-        c if c <= 0.04045 => c / 12.92,
-        c => ((c + 0.055) / 1.055).powf(2.4),
-    }
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
 /// Whether colours make better normals once taken out of sRGB: closer to length 1 and less tilted
@@ -309,7 +309,7 @@ fn picture(data: &[u8]) -> Result<Texels<u8>, String> {
         }
         ImageLuma16(_) | ImageLumaA16(_) => {
             let d = img.into_luma16().iter().map(|v| f64::from(*v)).collect();
-            Texels::Grey(whole(Grid { w, h, d }))
+            Texels::Grey(whole(Grid { w, h, d })?)
         }
         ImageRgb16(_) | ImageRgba16(_) => {
             let d = img.to_rgb16().pixels().map(|p| p.0.map(|v| (v >> 8) as u8)).collect();
@@ -335,10 +335,15 @@ fn ends(mut jpeg: &[u8]) -> bool {
     }
 }
 
-/// Whole numbers scaled to 0..1. A deep file whose values all fit in 8 bits is an 8-bit map.
-fn whole(g: Grid<f64>) -> Grid<f64> {
-    let scale = if g.d.iter().any(|v| *v > 255.0) { 65535.0 } else { 255.0 };
-    g.map(|v| v / scale)
+/// Whole numbers of 16 or 32 bits, scaled so that 65535 is white, however dark the map is. Beyond
+/// that, on either side of 0, nobody can tell which number stands for white.
+fn whole(g: Grid<f64>) -> Result<Grid<f64>, String> {
+    if let Some(v) = g.d.iter().find(|v| v.abs() > 65535.0) {
+        return Err(format!(
+            "{v} does not fit in 16 bits: scale the map down, or save it as floats with gaps as NaN"
+        ));
+    }
+    Ok(g.map(|v| v / 65535.0))
 }
 
 /// TIFF, by its own decoder: [`image`] knows no single channel of floats or signed numbers, and
@@ -451,15 +456,11 @@ fn tiff(data: &[u8]) -> Result<Texels<u8>, String> {
             Texels::Grey(first(&v, w, h, planar).map(|[v]| f64::from(v) / 255.0))
         }
         (Gray(16) | Multiband { bit_depth: 16, .. }, D::U16(v)) => {
-            Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| f64::from(v))))
+            Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| f64::from(v)))?)
         }
-        (Gray(16), D::I16(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))),
-        // Above 65535 nobody can tell which number stands for white.
-        (Gray(32), D::U32(v)) if v.iter().any(|v| *v > 65535) => {
-            return Err("whole numbers above 65535: save them as 16-bit grey or as floats".into());
-        }
-        (Gray(32), D::U32(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))),
-        (Gray(32), D::I32(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))),
+        (Gray(16), D::I16(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))?),
+        (Gray(32), D::U32(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))?),
+        (Gray(32), D::I32(v)) => Texels::Grey(whole(first(&v, w, h, planar).map(|[v]| v.into()))?),
         (Gray(32), D::F32(v)) => Texels::Grey(first(&v, w, h, planar).map(|[v]| v.into())),
         _ => {
             return Err(format!(
