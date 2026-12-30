@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Which maps make up a material, for one or for a whole folder of them.
 use super::json::{self, Json};
+use super::read::file_name;
 use super::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,10 +17,27 @@ const DIRECTX: &str = "dx directx nordx normaldx normaldirectx";
 /// material's name, as in `green_rough_planks_diff`.
 const OTHER: &str = "diff diffuse col color basecolor albedo ao occlusion ambientocclusion arm \
                      bump metal metallic metalness spec specular gloss opacity mask";
-/// Extensions looked for in a folder. OpenEXR cannot be read, but should not be missed either.
+/// Extensions looked for in a folder. Of two files for the same map, the one that comes first here
+/// counts: plain numbers, then TIFF, which can hold them as well, then pictures, with those that
+/// lose detail last. Without a size, a `bin` may be a mesh. OpenEXR cannot be read, but should not
+/// be missed either.
 const KINDS: [&str; 16] = [
-    "pgm", "ppm", "pnm", "pfm", "raw", "f32", "bin", "csv", "png", "jpg", "jpeg", "tif", "tiff",
-    "bmp", "webp", "exr",
+    "pfm", "raw", "f32", "csv", "tif", "tiff", "pgm", "ppm", "pnm", "png", "bmp", "jpg", "jpeg",
+    "webp", "bin", "exr",
+];
+/// What an entry of a manifest can say.
+const KEYS: [&str; 11] = [
+    "name",
+    "size_m",
+    "height_scale_m",
+    "height",
+    "normal",
+    "linearize_normal",
+    "rough",
+    "width",
+    "height_px",
+    "source",
+    "license",
 ];
 
 /// One material to measure.
@@ -37,7 +55,7 @@ pub struct Job {
     pub normal: Option<PathBuf>,
     /// Whether the normal map is sRGB-encoded.
     pub linearize_normal: bool,
-    /// Linear roughness map.
+    /// Linear roughness map, from 0 to 1.
     pub rough: Option<PathBuf>,
     /// Size of the maps that are RAW files.
     pub raw_size: read::RawSize,
@@ -74,22 +92,28 @@ impl Job {
     /// Read the maps and measure them.
     pub fn run(&self) -> Result<Profile, String> {
         let license = license(&self.license)?;
-        let scalar = |path: &Option<PathBuf>, ready: &dyn Fn(Grid<f64>) -> Grid<f64>| match path {
-            Some(p) => {
-                read::scalar(p, self.raw_size).map(|g| Some(ready(g).fit(self.max_dim, mean4)))
-            }
-            None => Ok(None),
-        };
-        // Before the first halving, or a gap would spread.
-        let height = scalar(&self.height, &|g| filled(g.map(|v| v * self.height_scale_m)))?;
-        let (mut normal, mut notes, mut warnings) = (None, Vec::new(), self.warnings.clone());
+        let (mut height, mut normal, mut rough) = (None, None, None);
+        let (mut notes, mut warnings) = (Vec::new(), self.warnings.clone());
+        if let Some(p) = &self.height {
+            let (map, warning) = read::heights(p, self.raw_size)?;
+            warnings.extend(warning);
+            height = Some(map.map(|v| v * self.height_scale_m).fit(self.max_dim, mean4));
+        }
         if let Some(p) = &self.normal {
             let n = read::normals(p, self.raw_size, self.linearize_normal)?;
+            // Halving mixes normals, not slopes, so this has to come first.
+            let climb = climb(&n.map);
+            let map = n.map.fit(self.max_dim, mean4_normal);
+            // One that was read the wrong way leans because of that.
+            let leans =
+                || Some(format!("normal_map_leans ({}): {}", file_name(p), leaning(&map, climb)?));
+            warnings.extend(n.warning.or_else(leans));
             notes = n.notes;
-            warnings.extend(n.warning);
-            normal = Some(n.map.fit(self.max_dim, mean4_normal));
+            normal = Some(map);
         }
-        let rough = scalar(&self.rough, &|g| g)?;
+        if let Some(p) = &self.rough {
+            rough = Some(read::roughness(p, self.raw_size)?.fit(self.max_dim, mean4));
+        }
 
         let measured =
             measure(&self.name, self.size_m, height.as_ref(), normal.as_ref(), rough.as_ref())
@@ -148,6 +172,12 @@ fn manifest(path: &Path, base: &Job) -> Result<Vec<Job>, String> {
     if let Json::Object(o) = &mut list
         && let Some(entries) = o.remove("entries")
     {
+        // The list itself may have a name.
+        if let Some(key) = o.keys().find(|k| *k != "name" && KEYS.contains(&k.as_str())) {
+            return Err(format!(
+                "\"{key}\" beside \"entries\" does nothing: say it in each entry, and only there"
+            ));
+        }
         list = entries;
     }
     let Json::List(entries) = list else {
@@ -159,7 +189,7 @@ fn manifest(path: &Path, base: &Job) -> Result<Vec<Job>, String> {
     let folder = path.parent().unwrap_or(Path::new(""));
     let mut base = base.clone();
     if base.source.is_empty() {
-        base.source = path.file_name().unwrap_or_default().to_string_lossy().into();
+        base.source = file_name(path).into();
     }
     entries
         .iter()
@@ -171,6 +201,9 @@ fn manifest(path: &Path, base: &Job) -> Result<Vec<Job>, String> {
 /// One material of a manifest.
 fn entry(entry: &Json, folder: &Path, base: &Job) -> Result<Job, String> {
     let Json::Object(entry) = entry else { return Err("not an object".into()) };
+    if let Some(key) = entry.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(format!("unknown \"{key}\", expected {}", KEYS.join(", ")));
+    }
     let get = |key: &str| entry.get(key).filter(|v| **v != Json::Null);
     let text = |key: &str| match get(key) {
         None => Ok(None),
@@ -223,75 +256,175 @@ fn entry(entry: &Json, folder: &Path, base: &Job) -> Result<Job, String> {
 fn discover(folder: &Path, base: &Job) -> Vec<Job> {
     let mut files = Vec::new();
     walk(folder, &mut files);
+    // With a size for RAW files, a `bin` is one of them.
+    let sized = base.raw_size.0.and(base.raw_size.1).is_some();
+    let rank =
+        |f: &Path| KINDS.iter().position(|k| is_a(f, k) || sized && *k == "raw" && is_a(f, "bin"));
+    files.retain(|f| rank(f).is_some());
     files.sort();
-    // Last, so that they only count where there is nothing else.
-    files.sort_by_key(|f| exr(f));
+    files.sort_by_key(|f| rank(f));
     let mut base = base.clone();
     if base.source.is_empty() {
-        base.source = format!("local:{}", folder.file_name().unwrap_or_default().to_string_lossy());
+        base.source = format!("local:{}", file_name(folder));
     }
 
-    let mut found = BTreeMap::new();
+    // The files for the height, the normal and the roughness map of each material.
+    let mut found = BTreeMap::<String, [Vec<(PathBuf, Worth)>; 3]>::new();
+    let mut tables = Vec::new();
     for file in files {
-        let kind = file.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        let title = file.file_stem().unwrap_or_default().to_string_lossy();
         // On disks that are not its own macOS keeps a `._rock_height.png` beside `rock_height.png`.
-        if !KINDS.contains(&kind.as_str()) || stem.starts_with("._") {
+        if title.starts_with("._") {
             continue;
         }
-        let low = stem.to_ascii_lowercase();
+        let low = stem(&file);
         let [normal, rough, height] = [NORMAL, ROUGH, HEIGHT].map(|kind| last(&low, kind));
-        // Beside another word for height, `z` says how high: `S12_height_z10um`.
-        let height = height.or_else(|| last(&low, "z"));
+        // Beside another word for height, `z` says how high: `S12_height_z10um`. After one for
+        // normals it is not a height.
+        let z = || last(&low, "z").filter(|&z| normal.is_none_or(|n| z < n));
+        let height = height.or_else(z);
+        // No table holds normals, but a `S12_height_norm.csv` holds heights that were scaled.
+        let (table, other) = (is_a(&file, "csv"), height.max(rough));
+        let scaled = |at: usize| other.is_some() && words(&low[at + 1..]).next() == Some("norm");
+        let normal = normal.filter(|&at| !table || Some(at) > other && !scaled(at));
         // A normal map may hold more in its alpha, and say so. Of the others the last word counts:
         // the material itself may be called rough.
-        let (at, slot): (usize, fn(&mut Job) -> &mut Option<PathBuf>) = match (normal, rough) {
-            (Some(at), _) => (at, |job| &mut job.normal),
+        let (at, map) = match (normal, rough) {
+            (Some(at), _) => (at, 1),
             (None, Some(at)) if rough > height => {
                 let mut rest = words(&low[at + 1..]);
                 let part = matches!(rest.next(), Some("rough" | "roughtexture"));
                 if part && rest.any(|w| is(w, OTHER)) {
                     continue;
                 }
-                (at, |job| &mut job.rough)
+                (at, 2)
             }
             _ => match height {
-                Some(at) => (at, |job| &mut job.height),
+                Some(at) => (at, 0),
                 None => continue,
             },
         };
         let mut parts = file.strip_prefix(folder).unwrap_or(&file).components();
-        let name = match (parts.next(), parts.next()) {
-            (Some(sub), Some(_)) => sub.as_os_str().to_string_lossy().into_owned(),
-            _ => stem[..if at > 0 { at } else { stem.len() }].to_string(),
+        let (loose, name) = match (parts.next(), parts.next()) {
+            (Some(sub), Some(_)) => (false, sub.as_os_str().to_string_lossy().into_owned()),
+            _ => (true, title[..if at > 0 { at } else { title.len() }].to_string()),
         };
-        let job = found.entry(name).or_insert_with_key(|n| Job { name: n.clone(), ..base.clone() });
-        slot(job).get_or_insert(file);
-    }
-
-    let mut jobs: Vec<Job> = found.into_values().collect();
-    for job in &mut jobs {
-        // One that is nothing without them is left to fail, which says why.
-        if [&job.height, &job.normal].into_iter().flatten().all(|p| exr(p)) {
+        if loose && table && map == 1 {
+            tables.push((title.to_string(), name, file));
             continue;
         }
-        for map in [&mut job.height, &mut job.normal, &mut job.rough] {
-            if let Some(file) = map.take_if(|p| exr(p)) {
-                let file = file.file_name().unwrap_or_default().to_string_lossy();
-                job.warnings.push(format!("{file} passed over: OpenEXR pictures cannot be read"));
+        // A table whose name goes on may only be about the map: `S12_height_stats.csv`.
+        let about = words(&low[at + 1..]).nth(1).is_some();
+        let worth = worth(&file, map, about);
+        found.entry(name).or_default()[map].push((file, worth));
+    }
+    // Loose tables of normals belong to the material whose name is the longest start of theirs:
+    // `S12` for `S12_height_normals.csv`.
+    for (title, name, file) in tables {
+        let begins = |other: &&String| {
+            title.strip_prefix(other.as_str()).is_some_and(|rest| rest.starts_with('_'))
+        };
+        let material = found.keys().rfind(begins).cloned();
+        let worth = worth(&file, 1, false);
+        found.entry(material.unwrap_or(name)).or_default()[1].push((file, worth));
+    }
+
+    let inside = |f: &Path| f.strip_prefix(folder).unwrap_or(f).display().to_string();
+    let mut jobs = Vec::new();
+    for (name, maps) in found {
+        let mut warnings = Vec::new();
+        let sound = |map: usize| maps[map].iter().find(|(_, worth)| matches!(worth, Worth::Map));
+        let few = |map: usize| maps[map].iter().find(|(_, worth)| matches!(worth, Worth::Few(_)));
+        let exr = |map: usize| maps[map].iter().find(|(file, _)| is_a(file, "exr"));
+        // Without a height or normal map, a line or a few heights have to do, but not beside an
+        // OpenEXR height map. If there are none, the material is left to fail, which says why: on
+        // an OpenEXR picture, or else on the first files.
+        let lost = sound(0).or(sound(1)).is_none();
+        let line = few(0).is_some() && exr(0).is_none();
+        let open = [0, 1].into_iter().find(|map| exr(*map).is_some());
+        let [height, normal, rough] = [0, 1, 2].map(|map| {
+            let used = sound(map).or_else(|| match lost {
+                true if line => few(map),
+                true if open == Some(map) => exr(map),
+                true if open.is_none() => maps[map].first(),
+                _ => None,
+            });
+            if let Some((file, Worth::Few(why))) = used {
+                warnings.push(format!("{} is used, but {why}", inside(file)));
             }
-        }
+            let used = used.map(|(file, _)| file);
+            for (file, worth) in maps[map].iter().filter(|(file, _)| Some(file) != used) {
+                let why = match (worth, used) {
+                    (Worth::Few(why) | Worth::Nothing(why), _)
+                        if used.is_none() || !is_a(file, "exr") =>
+                    {
+                        why.clone()
+                    }
+                    (Worth::Map, Some(used)) if map != 1 || !twins(file, used) => {
+                        format!("{} is used", inside(used))
+                    }
+                    // Beside the file that is used, OpenEXR ones do not matter, nor does its twin.
+                    _ => continue,
+                };
+                warnings.push(format!("{} passed over: {why}", inside(file)));
+            }
+            used.cloned()
+        });
+        jobs.push(Job { name, height, normal, rough, warnings, ..base.clone() });
     }
     jobs
 }
 
-fn exr(file: &Path) -> bool {
-    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+/// What a file is worth whose name says that it holds a map.
+enum Worth {
+    /// It is taken for that map.
+    Map,
+    /// It holds a line or a few numbers, for this reason no map.
+    Few(String),
+    /// It cannot be read, for this reason.
+    Nothing(String),
+}
+
+/// What a file is worth as the height (0), normal (1) or roughness map (2) of a material. A table
+/// that may only be `about` that map has to hold one.
+fn worth(file: &Path, map: usize, about: bool) -> Worth {
+    let held = match (map, is_a(file, "csv")) {
+        _ if is_a(file, "exr") => return Worth::Nothing("OpenEXR pictures cannot be read".into()),
+        (1, true) => return Worth::Nothing("normals cannot be read from a CSV".into()),
+        (0, true) if about => read::heights(file, (None, None)).map(|(map, _)| map),
+        (2, true) if about => read::roughness(file, (None, None)),
+        _ => return Worth::Map,
+    };
+    match held {
+        Ok(g) if g.w.min(g.h) >= 8 => Worth::Map,
+        Ok(g) => Worth::Few(format!("{}x{} numbers are too few for a map", g.w, g.h)),
+        // The warning names the file already.
+        Err(e) => Worth::Nothing(e.replacen(&format!("{}: ", file.display()), "", 1)),
+    }
+}
+
+/// Whether two files side by side hold the same normal map, one for OpenGL and one for DirectX.
+fn twins(a: &Path, b: &Path) -> bool {
+    let bare = |f: &Path| {
+        let sides = ["directx", "opengl", "dx", "ogl", "gl", "_"];
+        sides.iter().fold(stem(f), |name, side| name.replace(side, ""))
+    };
+    a.parent() == b.parent() && directx(a) != directx(b) && bare(a) == bare(b)
+}
+
+/// The name of a file in small letters, without its extension.
+fn stem(file: &Path) -> String {
+    file.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
+}
+
+/// Whether a file has this extension.
+fn is_a(file: &Path, kind: &str) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind))
 }
 
 /// Whether a file name says that it is a DirectX normal map.
 pub(super) fn directx(file: &Path) -> bool {
-    let name = file.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let name = stem(file);
     let from = last(&name, NORMAL).unwrap_or(0);
     words(&name[from..]).any(|w| is(w, DIRECTX))
 }

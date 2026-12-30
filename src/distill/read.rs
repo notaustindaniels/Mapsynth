@@ -33,37 +33,101 @@ impl<C> Texels<C> {
     }
 }
 
-/// Read a height or roughness map. Colours become grey.
-pub fn scalar(path: &Path, size: RawSize) -> Result<Grid<f64>, String> {
-    open(path, |kind, data| match kind {
-        "pgm" | "ppm" | "pfm" | "pnm" => Ok(match netpbm(data)? {
-            Texels::Grey(g) => g,
-            Texels::Colour(g) => g.map(|[r, g, b]| 0.2126 * r + 0.7152 * g + 0.0722 * b),
-        }),
-        "raw" | "f32" | "bin" => Ok(raw(data, size)?.map(|[v]| v)),
-        "csv" => csv(data),
-        _ => Ok(match picture(data)? {
-            Texels::Grey(g) => g,
-            Texels::Colour(g) => g.map(|c| {
-                // Rec. 601 luma in 16.16 fixed point, as image libraries round it.
-                let [r, g, b] = c.map(u32::from);
-                f64::from((r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16) / 255.0
-            }),
-        }),
+/// Read a height map, and hand it over with what looks wrong with it. Colours become grey.
+pub fn heights(path: &Path, size: RawSize) -> Result<(Grid<f64>, Option<String>), String> {
+    let (map, coloured) = open(path, |kind, data| grey(kind, data, size, true))?;
+    let warning = coloured.then(|| {
+        format!("height_map_in_colours ({}): brightness is taken for height", file_name(path))
+    });
+    Ok((map, warning))
+}
+
+/// Read a roughness map: 0 to 1, with NaN or infinity for gaps.
+pub fn roughness(path: &Path, size: RawSize) -> Result<Grid<f64>, String> {
+    open(path, |kind, data| match grey(kind, data, size, false)? {
+        (map, false) => super::roughness(map),
+        _ => Err("a roughness map is grey, not in colours. If this holds several maps, save the \
+                  channel with the roughness alone (in _arm the green one)"
+            .into()),
     })
+}
+
+/// A map of one number a texel, and whether they come from colours. In a PFM these can be `heights`
+/// of any size.
+fn grey(
+    kind: &str,
+    data: &[u8],
+    size: RawSize,
+    heights: bool,
+) -> Result<(Grid<f64>, bool), String> {
+    Ok(match kind {
+        "pgm" | "ppm" | "pfm" | "pnm" => match netpbm(data)? {
+            Texels::Grey(g) => (g, false),
+            Texels::Colour(g) => {
+                let white = match heights && data.starts_with(b"PF") {
+                    true => known(&g).flatten().fold(0.0, |most, v| v.abs().max(most)),
+                    false => 1.0,
+                };
+                let coloured = coloured(&g, white);
+                (g.map(|[r, g, b]| 0.2126 * r + 0.7152 * g + 0.0722 * b), coloured)
+            }
+        },
+        "raw" | "f32" | "bin" => (raw(data, size)?.map(|[v]| v), false),
+        "csv" => (csv(data)?, false),
+        _ => match picture(data)? {
+            Texels::Grey(g) => (g, false),
+            Texels::Colour(g) => {
+                let coloured = coloured(&g, 255.0);
+                // Rec. 601 luma in 16.16 fixed point, as image libraries round it.
+                let luma = |c: [u8; 3]| {
+                    let [r, g, b] = c.map(u32::from);
+                    f64::from((r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16) / 255.0
+                };
+                (g.map(luma), coloured)
+            }
+        },
+    })
+}
+
+/// Whether the channels are more than a tenth of white apart on average, gaps left out. Grey stored
+/// as colours has them at the same value, but for a trace that a JPEG leaves.
+fn coloured<C: Copy + Into<f64>>(g: &Grid<[C; 3]>, white: f64) -> bool {
+    let apart = |c: &[C; 3]| {
+        let c: [f64; 3] = c.map(Into::into);
+        let [r, g, b] = c;
+        // `max` and `min` would pass over NaN.
+        c.iter().all(|v| v.is_finite()).then(|| r.max(g).max(b) - r.min(g).min(b))
+    };
+    let known = || g.d.iter().filter_map(apart);
+    sum(known()) > 0.1 * white * known().count() as f64
+}
+
+/// The name of a file, for messages.
+pub(super) fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 /// Read a normal map: OpenGL, or DirectX if its name says so, whose y is turned round. It holds
 /// vectors (-1 to 1) if anything in it is negative, else colours (0 to 1), which `linearize` takes
 /// out of sRGB first.
 pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, String> {
-    let texels = open(path, |kind, data| match kind {
-        "pgm" | "ppm" | "pfm" | "pnm" => netpbm(data)?.colour(),
-        "raw" | "f32" | "bin" => raw(data, size),
-        _ => Ok(picture(data)?.colour()?.map(|c| c.map(|v| f64::from(v) / 255.0))),
+    let (texels, signed) = open(path, |kind, data| {
+        let texels = match kind {
+            "pgm" | "ppm" | "pfm" | "pnm" => netpbm(data)?.colour()?,
+            "raw" | "f32" | "bin" => raw(data, size)?,
+            "csv" => return Err("normals cannot be read from a CSV".into()),
+            _ => picture(data)?.colour()?.map(|c| c.map(|v| f64::from(v) / 255.0)),
+        };
+        let signed = known(&texels).flatten().any(|v| *v < -1e-4);
+        let above = known(&texels).filter(|c| c.iter().any(|v| *v > 2.0)).count();
+        if !signed && 2 * above > known(&texels).count() {
+            return Err("the colours of a normal map go from 0 to 1, but most of this one is \
+                        above 2: divide it by 255 or 65535"
+                .into());
+        }
+        Ok((texels, signed))
     })?;
 
-    let signed = known(&texels).flatten().any(|v| *v < -1e-4);
     let directx = batch::directx(path);
     // Little green: a finished sRGB picture was turned round. That has to be undone before it is
     // decoded. To a linear one it makes no difference.
@@ -73,10 +137,15 @@ pub fn normals(path: &Path, size: RawSize, linearize: bool) -> Result<Normals, S
     let (mut notes, mut warning) = (Vec::new(), None);
     if linearize && !signed {
         notes.push("normal map sRGB->linear applied (--linearize-normal)".into());
-    } else if !signed && let Some(why) = looks_srgb(&texels) {
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        warning =
-            Some(format!("normal_map_likely_srgb ({file}): {why}; re-run with --linearize-normal"));
+    }
+    if !signed && let Some(why) = misread(&texels, linearize) {
+        let (likely, how) = if linearize { ("linear", "without") } else { ("srgb", "with") };
+        warning = Some(format!(
+            "normal_map_likely_{likely} ({}): {why}; read it {how} --linearize-normal, which in a \
+             batch counts for all, or with \"linearize_normal\": {} in a manifest",
+            file_name(path),
+            !linearize
+        ));
     }
     if directx {
         notes.push("DirectX normal map, y turned round".into());
@@ -114,11 +183,11 @@ fn linear(c: f64) -> f64 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-/// Whether colours make better normals once taken out of sRGB: closer to length 1 and less tilted
-/// on the whole. If so, the numbers that say so.
-fn looks_srgb(colours: &Grid<[f64; 3]>) -> Option<String> {
+/// Whether colours make better normals the other way, taken out of sRGB or not: closer to length 1
+/// and less than half as tilted on the whole. If so, the numbers that say so.
+fn misread(colours: &Grid<[f64; 3]>, linearize: bool) -> Option<String> {
     let (red, green) = (mean(colours, 0), mean(colours, 1));
-    if red.min(green) <= 0.62 {
+    if !linearize && red.min(green) <= 0.62 {
         return None;
     }
     // Mean x, mean y and mean error in length of the normals.
@@ -134,8 +203,9 @@ fn looks_srgb(colours: &Grid<[f64; 3]>) -> Option<String> {
     };
     let (raw, lin) = (look(|v| v), look(linear));
     let tilt = |s: [f64; 3]| s[0].abs() + s[1].abs();
-    let srgb = tilt(lin) < tilt(raw) * 0.5 && lin[2] < raw[2];
-    srgb.then(|| {
+    let (this, other) = if linearize { (lin, raw) } else { (raw, lin) };
+    let better = tilt(other) < tilt(this) * 0.5 && other[2] < this[2];
+    better.then(|| {
         format!(
             "mean_rgb=({red:.3},{green:.3}) raw_xy=({:+.3},{:+.3}) raw_len_dev={:.3} -> \
              linear_xy=({:+.3},{:+.3}) linear_len_dev={:.3}",
@@ -235,44 +305,123 @@ fn raw<const N: usize>(data: &[u8], (w, h): RawSize) -> Result<Grid<[f64; N]>, S
     let side = |n: Option<i64>| n.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
     let (w, h) =
         side(w).zip(side(h)).ok_or("RAW float32 needs a positive --width and --height-px")?;
-    let count = [h, N].into_iter().try_fold(w, usize::checked_mul);
-    let values: Vec<f64> = items(data, count)
-        .map_err(|e| format!("{e} ({w}x{h}x{N} float32 expected, {} bytes found)", data.len()))?
-        .iter()
-        .map(|b| f64::from(f32::from_le_bytes(*b)))
-        .collect();
-    Ok(Grid { w, h, d: values.as_chunks().0.to_vec() })
+    // Its length is all that such a file says about itself.
+    let bytes = [h, N, 4].iter().fold(w as u128, |bytes, n| bytes.saturating_mul(*n as u128));
+    if data.len() as u128 != bytes {
+        return Err(format!(
+            "{w}x{h}x{N} float32 take {bytes} bytes, this has {}: another size or type, a header, \
+             or several slices?",
+            data.len()
+        ));
+    }
+    let values = data.as_chunks().0.iter().map(|b| f64::from(f32::from_le_bytes(*b)));
+    Ok(Grid { w, h, d: values.collect::<Vec<_>>().as_chunks().0.to_vec() })
 }
 
-/// A table of numbers. Empty cells and those that start with `#` do not count.
+/// A table of heights or roughness, one row to a line. Between two numbers, cells that are empty or
+/// start with `#`, as `#N/A` does, are gaps. At the ends of a line they do not count. Between two
+/// rows, a line of them is a row of gaps.
 fn csv(data: &[u8]) -> Result<Grid<f64>, String> {
     let text = std::str::from_utf8(data).map_err(|e| e.to_string())?;
     // Spreadsheets like to start with a byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let (mut w, mut h, mut d) = (0, 0, Vec::new());
+    let (mut w, mut d, mut end, mut holes) = (0, Vec::<f64>::new(), 0, 0);
     for line in text.split(['\n', '\r']) {
         let start = d.len();
+        let mut empty = 0;
         for cell in line.split(',') {
             let cell = cell.trim();
             // Both quotes or none: a cell like "0,5" is one number, and not one that can be read.
             let bare = cell.strip_prefix('"').and_then(|c| c.strip_suffix('"'));
             let cell = bare.unwrap_or(cell).trim();
-            if !cell.is_empty() && !cell.starts_with('#') {
-                d.push(cell.parse().map_err(|_| format!("'{cell}' is not a number"))?);
+            if cell.is_empty() || cell.starts_with('#') {
+                empty += 1;
+                continue;
             }
+            if d.len() > start {
+                d.resize(d.len() + empty, f64::NAN);
+                if w == 0 {
+                    holes += empty;
+                }
+            }
+            empty = 0;
+            d.push(cell.parse().map_err(|_| format!("'{cell:.40}' is not a number"))?);
         }
         let found = d.len() - start;
         if found == 0 {
+            // Not all of these are rows of gaps: some are blank, others are comments that a
+            // spreadsheet filled up with commas. `#N/A` and its like have neither blanks nor small
+            // letters.
+            let mut cells = line.split(',').map(|cell| cell.trim_matches([' ', '\t', '"']));
+            let first = cells.next().unwrap_or_default();
+            let words = |c: char| c == ' ' || c.is_alphabetic() && !c.is_uppercase();
+            let note = first.contains(words) && cells.all(str::is_empty);
+            if empty >= w.max(2) && !note {
+                d.resize(start + w, f64::NAN);
+            }
             continue;
         }
-        if h == 0 {
+        if w == 0 {
             w = found;
         } else if found != w {
-            return Err(format!("row {} has {found} numbers, the first has {w}", h + 1));
+            return Err(format!(
+                "row {} spans {found} cells from its first number to its last, the first row {w}: \
+                 leave out the numbers of columns and rows, or write nan for gaps at the ends of a \
+                 line",
+                start / w + 1
+            ));
         }
-        h += 1;
+        end = d.len();
     }
-    if h == 0 { Err("no numbers in the file".into()) } else { Ok(Grid { w, h, d }) }
+    if w == 0 {
+        return Err("no numbers in the file".into());
+    }
+    d.truncate(end);
+    let h = end / w;
+
+    // What else such a file can hold passes for a map too, and gives numbers that look sound.
+    let (few, many) = (w.min(h), w.max(h));
+    if h > 1 && few < 12 && many > 8 * few {
+        return Err(format!(
+            "a table of {w}x{h} looks like a list of points, not like a map: a row of the map, or \
+             a whole profile, belongs in one line. A map that narrow can be read as PFM"
+        ));
+    }
+    // Numbers of columns may stand above every few of them only. Where a map has gaps in its first
+    // row, some of the numbers there are neighbours, and most of the gaps go on in the next row.
+    let alone = d[..w].windows(2).all(|two| two.iter().any(|v| v.is_nan()));
+    let next = d.chunks(w).skip(1).find(|row| row.iter().any(|v| v.is_finite()));
+    let below = d.iter().zip(next.unwrap_or_default());
+    let bare = below.filter(|(v, next)| v.is_nan() && next.is_finite()).count();
+    if h > 1 && 3 * holes > w && (alone || 3 * bare > w) {
+        return Err("the first row has numbers above some columns only: leave out the numbers of \
+                    columns, or write nan for gaps"
+            .into());
+    }
+    // The numbers or positions of columns and rows run in equal steps, but for some rounding. The
+    // first may be that of the corner. Heights can do so as well, but then those next to them go on
+    // in much the same steps. Gaps do not count, unless they are about half of the line.
+    let step = |from: usize, by: usize, n: usize, off: f64| {
+        let line = || (1..n).map(|i| (i as f64, d[from + i * by])).filter(|(_, v)| v.is_finite());
+        let ((i, a), (j, b)) = line().next().zip(line().next_back())?;
+        let step = (b - a) / (j - i);
+        let even = line().all(|(k, v)| ((v - a) / step - (k - i)).abs() < off);
+        (even && 2 * line().count() > n).then_some(step)
+    };
+    for (line, n, by, next) in [("row", w, 1, w), ("column", h, w, 1)] {
+        if n < 8 || n == d.len() {
+            continue;
+        }
+        let Some(first) = step(0, by, n, 0.3) else { continue };
+        // Up to a whole step off and three times as steep, but for some rounding.
+        if !step(next, by, n, 1.01).is_some_and(|step| (0.33..3.01).contains(&(step / first))) {
+            return Err(format!(
+                "the first {line} runs in equal steps, unlike the next: leave out the numbers of \
+                 columns and rows, or save the map as PFM if these are heights"
+            ));
+        }
+    }
+    Ok(Grid { w, h, d })
 }
 
 /// Any picture, told by what is in it, not by its name. Colours keep 8 bits a channel; one channel

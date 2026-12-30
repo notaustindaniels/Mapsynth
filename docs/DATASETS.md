@@ -106,9 +106,15 @@ Allowed license tags:
 as well. A `TIFF` may hold 8 or 16-bit grey or RGB, or 32-bit grey (whole numbers up to 65535, or
 floats). `mapsynth distill --help` lists every flag.
 
-It does not read `OpenEXR`, nor roughness packed into one picture with other maps (`_arm`). Poly Haven
-packs many normal and roughness maps as `OpenEXR`, but has all of them as `PNG` and `JPG` too. Without
-a roughness map, roughness is guessed from the slopes, and a `# note:` in the profile says so.
+It does not read `OpenEXR`, nor roughness packed into one picture with other maps (`_arm`): save the
+green channel of that by itself. Poly Haven packs many normal and roughness maps as `OpenEXR`, but has
+all of them as `PNG` and `JPG` too. Without a roughness map, roughness is guessed from the slopes, and
+a `# note:` in the profile says so.
+
+A `RAW` file holds one map and nothing else: no header, and no more slices. `--width` and `--height-px`
+count for all `RAW` maps of a material. A `CSV` file has one line for each row of the map, with commas
+in between, and no numbers of rows or columns. Lists of `x,y,z` points are not maps, and a normal map
+cannot be a `CSV`.
 
 Height maps stored as pictures go from 0 (black) to 1 (white), and 1 counts as one metre. Say how deep
 the relief is with `--height-scale-m`, or with `height_scale_m` in a manifest: without it, the slopes
@@ -117,14 +123,25 @@ The depths in the commands below are examples.
 
 In `PNG` and `TIFF` files, white is 255 with 8 bits and 65535 with 16 bits or 32-bit whole numbers,
 however dark the map is. A grey 8-bit map saved as 16 or 32-bit whole numbers, but not scaled up,
-comes out 257 times too low: multiply its values by 257 first. Mark gaps as NaN, in `PFM`, `RAW`,
-`CSV`, or float `TIFF` files: a number such as -9999 counts as a height. Numbers in those files are
-taken as they are: if they come from a picture, divide them by 255 or 65535 first.
+comes out 257 times too low: multiply its values by 257 first. Terrain saved in whole metres with 16
+or 32 bits needs `--height-scale-m 65535`. Numbers in `PFM`, `RAW`, `CSV`, or float `TIFF` files are
+taken as they are: if they come from a picture, divide them by 255 or 65535 first. Roughness goes from
+0 to 1, and what lies outside is cut off.
 
-If nobody states the depth, guess it low and measure the height map alone, then the normal map alone,
-both with the right `--size-m` and with `--max-dim 0`. The guess times the first `slope` number of the
-normal map, divided by that of the height map, is a rough estimate, and rather too deep: for the four
-scans in `docs/maxvalue/holo-beyond-nanite/real_fits` it is 1.3 to 1.6 times the depth used there.
+Mark gaps as NaN or infinity, in `PFM`, `RAW`, `CSV`, or float `TIFF` files: a number such as -9999
+counts as a height. In a `CSV` file, cells between two numbers are gaps as well if they are empty or
+start with `#`, and so are whole lines of them with as many cells as the map is wide, unless all they
+hold is a comment in the first cell, with blanks or small letters in it (`# lost,,,`, but not
+`#N/A,,,`). At either end of a line or of the file they do not count, and a first row with many of them
+can be refused, as numbers of columns look like that: write `nan` there. Gaps in heights and roughness
+are left out of all numbers, and a map with too many of them is refused. If there still are some once
+the map is halved, a `# note:` says how many. In normal maps they count as level ground.
+
+If nobody states the depth, guess it low and measure the height map alone, then the normal map alone
+(not one that leans, see below), both with the right `--size-m` and with `--max-dim 0`. The guess times
+the first `slope` number of the normal map, divided by that of the height map, is a rough estimate, and
+rather too deep: for the four scans in `docs/maxvalue/holo-beyond-nanite/real_fits` it is 1.3 to 1.6
+times the depth used there.
 
 ### Self-Demo (Zero External Data)
 
@@ -176,7 +193,12 @@ cargo run --release -- distill \
 ```sh
 # Auto-discovers *_height/*_disp, *_nor_gl/*_normal, *_rough/*_roughness tiles. Each subfolder is
 # one material, however deep its maps lie; loose files are grouped by name. All get the same size
-# and depth. DirectX normal maps (*_nor_dx, *_NormalDX) are turned round.
+# and depth. DirectX normal maps (*_nor_dx, *_NormalDX) are turned round. Of several files for one
+# map, PFM, RAW and CSV count before TIFF, TIFF before PGM and PNG, and those before JPG. Of one
+# extension, the first by path counts. A CSV whose name goes on, such as S12_height_stats.csv, only
+# counts if it holds a map of 8 texels or more a side, or if the material has no other height map and
+# no normal map but OpenEXR. A warning names the files not used, but not OpenEXR beside one used for
+# the same map, nor the second of two normal maps that differ only in OpenGL and DirectX.
 cargo run --release -- distill \
   --batch /path/to/ambientcg_subset/ \
   --size-m 1.0 \
@@ -195,7 +217,12 @@ cargo run --release -- distill \
 ```
 
 In a batch, `--linearize-normal` counts for every normal map. If the sRGB warning names only some of
-them, use the flag on those alone, or set `"linearize_normal": true` for them in a manifest.
+them, use the flag on those alone, or set `"linearize_normal": true` for them in a manifest. What an
+entry says itself counts more than the flag.
+
+A normal map that leans as a whole gets a warning, too. That is right for shingles and the like, whose
+parts all lean one way. If the surface is level, the map is at fault: `azimuth` and `tilt` are off then,
+and without a height map `slope` and the guessed roughness as well. Take its mean slope out first.
 
 Example `manifest.json`:
 
@@ -220,6 +247,10 @@ Example `manifest.json`:
   ]
 }
 ```
+
+An entry needs a `name` and a `height` or `normal` map. It can also hold `rough`, `size_m`,
+`height_scale_m`, `linearize_normal`, `width` and `height_px` (for `RAW` files), `source`, and
+`license`. Other keys are refused. Paths start from the folder of the manifest.
 
 ### Verification
 

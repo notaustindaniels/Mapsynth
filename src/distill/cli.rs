@@ -21,8 +21,8 @@ name. If there is a manifest.json in it, only what that lists is measured.
 
   --height FILE        height map
   --normal FILE        normal map: OpenGL, or DirectX if its name says so (_nor_dx, _NormalDX)
-  --rough FILE         linear roughness map
-  --linearize-normal   the normal map is sRGB-encoded
+  --rough FILE         linear roughness map, from 0 to 1
+  --linearize-normal   the normal map is sRGB-encoded (in a batch: all of them)
   --name NAME          material name (default: sample)
   --size-m M           width of the patch in metres (default: 1); texels are square
   --height-scale-m M   metres to one unit of the height map (default: 1); pictures go from 0
@@ -77,8 +77,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let folder = o.out.as_deref().unwrap_or(Path::new("mstat_out"));
         for job in jobs(path, &o.job)? {
             let written = job.run().and_then(|p| save(folder, &p).map(|()| p));
-            // If one fails, the warnings about those before it still count.
-            profiles.push(written.inspect_err(|_| warn(&profiles))?);
+            // If one fails, the warnings about those before it still count, and so does what was
+            // wrong with its own maps before they were read.
+            profiles.push(written.inspect_err(|_| {
+                warn(&profiles);
+                say(&job.name, &job.warnings);
+            })?);
         }
     } else {
         let p = o.job.run()?;
@@ -178,14 +182,21 @@ fn or<'a>(text: &'a str, default: &'a str) -> &'a str {
 
 /// Say what looks wrong with the maps, and what their licenses do not allow.
 fn warn(profiles: &[Profile]) {
-    for text in profiles.iter().flat_map(|p| &p.warnings) {
-        eprintln!("WARNING: {text}");
+    for p in profiles {
+        say(&p.name, &p.warnings);
     }
     if profiles.iter().any(|p| p.license == ACADEMIC) {
         eprintln!(
             "WARNING: license '{ACADEMIC}': emitting .mstat statistics only; \
              do NOT copy, commit, or ship raw scan images."
         );
+    }
+}
+
+/// Say what looks wrong with the maps of one material.
+fn say(name: &str, warnings: &[String]) {
+    for text in warnings {
+        eprintln!("WARNING: {name}: {text}");
     }
 }
 
